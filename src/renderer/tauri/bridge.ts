@@ -370,7 +370,7 @@ const versionApi = {
 };
 
 // ---------------------------------------------------------------------------
-// systemProxy / autoStart / admin
+// systemProxy / autoStart
 // ---------------------------------------------------------------------------
 const systemProxyApi = {
   enable: (address: string, port: number): Promise<void> =>
@@ -440,9 +440,6 @@ const autoStartApi = {
   }),
 };
 
-const adminApi = {
-  check: (): Promise<unknown> => invoke('admin_check'),
-};
 // ---------------------------------------------------------------------------
 // 未移植的 namespace：invoke 抛错，订阅 warn+空卸载
 // ---------------------------------------------------------------------------
@@ -472,7 +469,6 @@ export const api = {
   stats: stubNamespace('stats'),
   connection: stubNamespace('connection'),
   version: versionApi,
-  admin: adminApi,
   update: updateApi,
   autoSelect: autoSelectApi,
   appEvents: appEventsApi,

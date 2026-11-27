@@ -327,14 +327,3 @@ export interface AutoStartStatus {
   enabled: boolean;
   path?: string;
 }
-
-// ============================================================================
-// 平台信息
-// ============================================================================
-
-export interface PlatformInfo {
-  platform: NodeJS.Platform;
-  arch: string;
-  version: string;
-  isAdmin: boolean;
-}

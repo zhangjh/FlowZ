@@ -86,9 +86,6 @@ export const IPC_CHANNELS = {
   // 更新事件 (主进程 -> 渲染进程)
   EVENT_UPDATE_PROGRESS: 'update:progress',
 
-  // 管理员权限
-  ADMIN_CHECK: 'admin:check',
-
   // 事件 (主进程 -> 渲染进程)
   EVENT_PROXY_STARTED: 'event:proxyStarted',
   EVENT_PROXY_STOPPED: 'event:proxyStopped',

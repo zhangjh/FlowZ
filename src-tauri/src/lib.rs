@@ -432,19 +432,6 @@ fn autostart_is_enabled(app: tauri::AppHandle) -> Result<bool, String> {
     app.autolaunch().is_enabled().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn admin_check() -> Value {
-    #[cfg(unix)]
-    let is_admin = unsafe { libc::geteuid() == 0 };
-    #[cfg(not(unix))]
-    let is_admin = false;
-    serde_json::json!({
-        "isAdmin": is_admin,
-        "platform": std::env::consts::OS,
-        "needsElevationForTun": !is_admin,
-    })
-}
-
 // ---------------------------------------------------------------------------
 // 托盘 / 内部复用入口
 // ---------------------------------------------------------------------------
@@ -1373,7 +1360,6 @@ pub fn run() {
             system_proxy_get_status,
             autostart_set,
             autostart_is_enabled,
-            admin_check,
             autoselect_test_all,
             autoselect_get_status,
             autoselect_trigger_failover,
