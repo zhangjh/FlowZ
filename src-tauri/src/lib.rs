@@ -334,6 +334,20 @@ async fn proxy_get_status(proxy: tauri::State<'_, ProxyState>) -> Result<Value, 
     serde_json::to_value(&st).map_err(|e| format!("序列化失败: {}", e))
 }
 
+/// 运行时真正生效的出站（对应 proxy:getRuntimeOutbound）。
+/// 供 UI 显示实际承载流量的节点，用于发现「界面分组与底层节点不一致」。
+/// Clash API 未就绪 / 代理未运行时返回 null，前端静默忽略即可。
+#[tauri::command]
+async fn proxy_get_runtime_outbound() -> Result<Option<Value>, String> {
+    match clash::get_runtime_outbound().await {
+        Ok(out) => serde_json::to_value(&out)
+            .map(Some)
+            .map_err(|e| format!("序列化失败: {}", e)),
+        // 未运行或 API 不可用属正常状态，不当作命令错误上报
+        Err(_) => Ok(None),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 系统代理（对应 systemProxyApi）
 // ---------------------------------------------------------------------------
@@ -377,7 +391,25 @@ async fn logs_get(logs: tauri::State<'_, LogsState>, limit: Option<usize>) -> Re
 
 #[tauri::command]
 async fn logs_clear(logs: tauri::State<'_, LogsState>) -> Result<(), String> {
-    logs.lock().map(|mut m| m.clear()).map_err(|e| e.to_string())
+    // 1) 清空内存中的实时日志列表（前端展示用）
+    logs.lock().map(|mut m| m.clear()).map_err(|e| e.to_string())?;
+
+    // 2) 清空磁盘上的 singbox.log。TUN 模式下 sing-box 由提权守护进程启动、
+    //    stdout 抓不到，日志直接写入该文件（见 generate_log_config）。此前"清空"
+    //    只清内存列表，磁盘文件持续膨胀（实测可达 GB 级）。
+    //    用 truncate 原地清零而非 remove_file：sing-box 可能仍持有文件句柄，
+    //    删除后它继续写已删除的 inode，空间不会释放且新日志不再落盘；truncate
+    //    保留 inode、立即释放空间，且 follow_singbox_log 已处理 len < pos 重置。
+    let dir = config::user_data_dir()?;
+    let log_path = dir.join("singbox.log");
+    if log_path.exists() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .map_err(|e| format!("清空日志文件失败: {}", e))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1346,6 +1378,7 @@ pub fn run() {
             proxy_stop,
             proxy_restart,
             proxy_get_status,
+            proxy_get_runtime_outbound,
             get_pending_tray_action,
             get_pending_update_result,
             get_tray_speedtest_results,

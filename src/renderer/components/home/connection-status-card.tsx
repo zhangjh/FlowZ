@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react';
+import { api } from '@/ipc';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -15,6 +17,11 @@ import { Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import type { ServerGroup } from '@/bridge/types';
 
+interface RuntimeOutbound {
+  selector: string;
+  active: string;
+}
+
 export function ConnectionStatusCard() {
   const connectionStatus = useAppStore((state) => state.connectionStatus);
   const config = useAppStore((state) => state.config);
@@ -22,6 +29,28 @@ export function ConnectionStatusCard() {
   const isLoading = useAppStore((state) => state.isLoading);
   const saveConfig = useAppStore((state) => state.saveConfig);
   const setCurrentView = useAppStore((state) => state.setCurrentView);
+
+  // 运行时真正生效的出站：从 Clash API 读取，与 UI 选择的分组相互独立。
+  // 用于暴露「界面显示分组 A、底层却跑节点 B」这类状态不同步。
+  const [runtimeOutbound, setRuntimeOutbound] = useState<RuntimeOutbound | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const out = (await api.proxy.getRuntimeOutbound()) as RuntimeOutbound | null;
+        if (!cancelled) setRuntimeOutbound(out);
+      } catch {
+        // 代理未运行 / Clash API 未就绪时静默忽略
+        if (!cancelled) setRuntimeOutbound(null);
+      }
+    };
+    void load();
+    const timer = window.setInterval(load, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const servers = config?.servers || [];
   const selectedServerId = config?.selectedServerId;
@@ -44,6 +73,34 @@ export function ConnectionStatusCard() {
   // 分组有效成员（serverIds 里可能残留已被删除的节点）
   const groupMembers = (group: ServerGroup) =>
     group.serverIds.map((id) => servers.find((s) => s.id === id)).filter((s) => !!s);
+
+  // 把 sing-box 出站 tag 映射为可读名称：proxy-<id> / group-<id> / direct
+  const tagLabel = (tag?: string): string => {
+    if (!tag) return '—';
+    if (tag === 'direct') return '直连';
+    if (tag.startsWith('proxy-')) {
+      const id = tag.slice('proxy-'.length);
+      const s = servers.find((x) => x.id === id);
+      return s ? s.name : tag;
+    }
+    if (tag.startsWith('group-')) {
+      const id = tag.slice('group-'.length);
+      const g = groups.find((x) => x.id === id);
+      return g ? `${g.name}（自动）` : tag;
+    }
+    return tag;
+  };
+
+  // UI 当前选择对应的出站 tag（与 runtimeOutbound.selector 对比）
+  const uiTargetTag = selectedGroup
+    ? `group-${selectedGroup.id}`
+    : selectedServer
+      ? `proxy-${selectedServer.id}`
+      : 'direct';
+  const outOfSync =
+    !!runtimeOutbound &&
+    !!connectionStatus?.proxyCore.running &&
+    runtimeOutbound.selector !== uiTargetTag;
 
   // 出站下拉：分组本身是一个可选项（组名 + 自动故障转移说明），其下缩进列出成员节点
   // 选中成员 = 退出分组、只用该节点（与选中未分组节点走同一条路径）
@@ -255,6 +312,26 @@ export function ConnectionStatusCard() {
           <span className="text-sm text-muted-foreground">代理模式</span>
           <Badge variant="secondary">{statusInfo.mode}</Badge>
         </div>
+
+        {/* 运行时真正生效的节点：直接读自 sing-box，用于发现界面与底层不同步 */}
+        {connectionStatus?.proxyCore.running && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm text-muted-foreground shrink-0">生效节点</span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              {outOfSync && (
+                <Badge variant="destructive" className="text-xs shrink-0">
+                  不同步
+                </Badge>
+              )}
+              <span
+                className="text-sm font-medium truncate max-w-[180px]"
+                title={`selector=${runtimeOutbound?.selector ?? '—'} · active=${runtimeOutbound?.active ?? '—'}`}
+              >
+                {runtimeOutbound ? tagLabel(runtimeOutbound.active) : '读取中...'}
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* 服务器选择区域 */}
         {servers.length === 0 ? (

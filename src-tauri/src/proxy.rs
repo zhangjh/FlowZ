@@ -140,6 +140,11 @@ impl ProxyManager {
         if self.is_running() {
             self.stop(app).await?;
         }
+        // 任何启动路径（手动启动／关掉再开／自动重启／配置变更重启）都必须清除
+        // sing-box 的 selector 持久化缓存：cache.db 会覆盖 singbox_config.json 的
+        // default，导致 UI 显示 A 节点、实际却连缓存里的旧节点（如失效的 aws 节点）。
+        // 旧进程已在此 stop，此时删除缓存才能让本次生成的 default 生效。
+        clear_selector_cache().await;
         if reset_count {
             // 手动启动重置重启计数（与 TS 一致）
             self.reset_restart_count();
@@ -565,11 +570,9 @@ async fn clear_selector_cache() {
 impl ProxyManager {
     pub async fn restart(&mut self, app: &AppHandle, cfg: &UserConfig) -> Result<(), String> {
         let _ = app.emit("event:proxyRestarting", serde_json::json!({}));
+        // clear_selector_cache 已统一收敛到 start_with_reset()，覆盖所有启动路径，
+        // 此处不再重复清理（restart 最终也会走 start_with_reset）。
         self.stop(app).await?;
-        // sing-box 的 experimental.cache_file 会持久化 selector 选中状态，
-        // 下次启动时用它覆盖 singbox_config.json 里的 default，导致用户在 UI
-        // 切了分组/节点后仍连旧节点。重启前清掉缓存，让新 default 生效。
-        clear_selector_cache().await;
         self.start(app, cfg).await
     }
 

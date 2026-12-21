@@ -5,7 +5,7 @@
 
 use crate::config::ProxyMode;
 use crate::singbox::CLASH_API_PORT;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 fn base() -> String {
@@ -73,6 +73,44 @@ pub async fn get_selector(selector: &str) -> Result<Option<String>, String> {
         .await
         .map_err(|e| format!("解析 Clash API 响应失败: {}", e))?;
     Ok(info.now)
+}
+
+/// 运行时真正生效的出站信息。
+/// selector 是用户可选出站（proxy selector 的 now，通常是 group-xxx 或 proxy-xxx）；
+/// active 是最终承载流量的节点 tag——selector 为 urltest 分组时，再向下一层读它选中的节点。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeOutbound {
+    /// proxy selector 当前选中项的 tag（如 group-xxxx / proxy-xxxx / direct）
+    pub selector: String,
+    /// 实际承载流量的节点 tag（selector 为分组时为组内 urltest 选中的节点 tag）
+    pub active: String,
+}
+
+/// 读取运行时真正生效的出站（供 UI 显示，用于发现「界面分组与底层节点不一致」）。
+/// - 顶层 proxy selector 的 now 即 selector
+/// - 若 selector 以 "group-" 开头，认为它是 urltest 分组，再读该分组的 now 得到 active
+/// - 否则 active 就等于 selector
+/// 未运行 / Clash API 不可用时返回 Err，调用方应静默忽略，不影响主流程。
+pub async fn get_runtime_outbound() -> Result<RuntimeOutbound, String> {
+    let selector = get_selector("proxy")
+        .await?
+        .ok_or_else(|| "proxy selector 无选中项".to_string())?;
+    let group_now = if selector.starts_with("group-") {
+        get_selector(&selector).await?
+    } else {
+        None
+    };
+    let active = resolve_active(&selector, group_now);
+    Ok(RuntimeOutbound { selector, active })
+}
+
+/// 由 selector 与其分组 now 推导实际生效节点 tag（纯函数，便于测试）。
+/// selector 为分组且拿到组内选中节点时取后者，否则回退到 selector 本身。
+fn resolve_active(selector: &str, group_now: Option<String>) -> String {
+    match group_now {
+        Some(node) if selector.starts_with("group-") => node,
+        _ => selector.to_string(),
+    }
 }
 
 /// 模式 selector 的目标出站（与 singbox.rs 的 mode_selections 一致）
@@ -146,5 +184,21 @@ mod tests {
     #[test]
     fn base_url_has_port() {
         assert!(base().ends_with(":9091"));
+    }
+
+    #[test]
+    fn resolve_active_prefers_group_selection() {
+        // urltest 分组：取组内实际选中的节点
+        assert_eq!(
+            resolve_active("group-7d414", Some("proxy-c65e".into())),
+            "proxy-c65e"
+        );
+        // 分组但读不到组内选择：回退到分组 tag 本身
+        assert_eq!(resolve_active("group-7d414", None), "group-7d414");
+        // 直接选中单节点：active 就是 selector
+        assert_eq!(
+            resolve_active("proxy-f01de7f8", Some("ignored".into())),
+            "proxy-f01de7f8"
+        );
     }
 }

@@ -49,6 +49,7 @@ const proxyApi = {
   stop: (): Promise<void> => invoke('proxy_stop'),
   restart: (config?: unknown): Promise<void> => invoke('proxy_restart', { config: config ?? null }),
   getStatus: (): Promise<unknown> => invoke('proxy_get_status'),
+  getRuntimeOutbound: (): Promise<unknown> => invoke('proxy_get_runtime_outbound'),
   onStarted: (listener: Listener<{ pid: number; timestamp: string }>): Unsubscribe =>
     onEvent('event:proxyStarted', listener),
   onStopped: (listener: Listener<{ timestamp: string }>): Unsubscribe =>
