@@ -71,7 +71,14 @@ pub struct SingBoxDnsRule {
     pub domain: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain_suffix: Option<Vec<String>>,
-    pub server: String,
+    /// DNS 规则动作，缺省（None）等同 route（按 `server` 转发）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// action=predefined 时的应答码
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rcode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -593,6 +600,21 @@ fn generate_dns_config(config: &UserConfig) -> SingBoxDnsConfig {
 
     let mut rules = Vec::new();
 
+    // HTTPS/SVCB 查询（type 65/64）直接返回空 NOERROR，不下发任何 HTTPS RR。
+    //
+    // 原因：TUN 模式下 dns-local 是直连公共 DoH（120.53.53.53），它返回的 HTTPS 记录
+    // 带有被污染的 ipv4hint/ipv6hint（hint IP 落在无关网段，如 Facebook 的 2a03:2880:...face:b00c）。
+    // WebKit 会按 RFC 9460 直接连接 hint IP（不走 fakeip、不按域名分流）→ TLS 失败 → 白屏；
+    // Chrome 忽略 hint 只查 A/AAAA，所以同一网络下 Chrome 正常。
+    // 回空应答后客户端回退到 A/AAAA，这两类走下方 fakeip/真实 DNS 规则，行为一致。
+    rules.push(SingBoxDnsRule {
+        query_type: Some(vec!["HTTPS".to_string(), "SVCB".to_string()]),
+        action: Some("predefined".to_string()),
+        rcode: Some("NOERROR".to_string()),
+        server: None,
+        ..Default::default()
+    });
+
     // 代理服务器域名走本地 DNS（避免死循环）；用全部节点（热切换兼容）
     let mut proxy_domains: HashSet<String> = HashSet::new();
     for s in &config.servers {
@@ -605,7 +627,7 @@ fn generate_dns_config(config: &UserConfig) -> SingBoxDnsConfig {
         domains.sort();
         rules.push(SingBoxDnsRule {
             domain: Some(domains),
-            server: "dns-local".to_string(),
+            server: Some("dns-local".to_string()),
             ..Default::default()
         });
     }
@@ -632,7 +654,7 @@ fn generate_dns_config(config: &UserConfig) -> SingBoxDnsConfig {
     if !bypass.is_empty() {
         rules.push(SingBoxDnsRule {
             domain_suffix: Some(bypass),
-            server: real_dns_tag,
+            server: Some(real_dns_tag),
             ..Default::default()
         });
     }
@@ -640,7 +662,7 @@ fn generate_dns_config(config: &UserConfig) -> SingBoxDnsConfig {
     // 普通 A/AAAA 查询走 FakeIP
     rules.push(SingBoxDnsRule {
         query_type: Some(vec!["A".to_string(), "AAAA".to_string()]),
-        server: "fakeip".to_string(),
+        server: Some("fakeip".to_string()),
         ..Default::default()
     });
 
@@ -1360,7 +1382,42 @@ mod tests {
                     .unwrap_or(false)
             })
             .expect("应生成内网域名真实解析规则");
-        assert_eq!(real_rule.server, "dns-intranet");
+        assert_eq!(real_rule.server.as_deref(), Some("dns-intranet"));
+    }
+
+    /// 回归：HTTPS/SVCB 查询必须回空 NOERROR，不得落到 dns-local 下发被污染的 hint。
+    /// WKWebView 会按 RFC 9460 直接连 hint IP（绕过 fakeip/域名分流）导致 TLS 失败。
+    #[test]
+    fn dns_https_svcb_queries_answered_empty_before_any_route() {
+        for mode in [
+            crate::config::ProxyModeType::SystemProxy,
+            crate::config::ProxyModeType::Tun,
+        ] {
+            let mut cfg = sample_config();
+            cfg.proxy_mode_type = mode;
+            let sb = generate_singbox_config(&cfg, &sample_ctx()).unwrap();
+            let rules = sb.dns.as_ref().unwrap().rules.as_ref().unwrap();
+
+            let first = &rules[0];
+            let qt = first.query_type.as_ref().expect("首条规则应限定 query_type");
+            assert!(qt.iter().any(|t| t == "HTTPS") && qt.iter().any(|t| t == "SVCB"));
+            assert_eq!(first.action.as_deref(), Some("predefined"));
+            assert_eq!(first.rcode.as_deref(), Some("NOERROR"));
+            assert!(first.server.is_none());
+            assert!(first.domain.is_none() && first.domain_suffix.is_none());
+
+            // A/AAAA 仍走 fakeip，保证客户端回退后拿到 fakeip
+            let fake = rules
+                .iter()
+                .find(|r| {
+                    r.query_type
+                        .as_ref()
+                        .map(|t| t.iter().any(|x| x == "AAAA"))
+                        .unwrap_or(false)
+                })
+                .expect("A/AAAA fakeip 规则缺失");
+            assert_eq!(fake.server.as_deref(), Some("fakeip"));
+        }
     }
 
     /// 系统代理模式下 dns-local 本就是 local（系统 DNS），不应多生成 dns-intranet。
