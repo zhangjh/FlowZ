@@ -369,11 +369,6 @@ fn parse_resolv_conf(path: &str) -> Vec<String> {
 /// 也无直连规则的情况，DNS 查询会绕回 TUN 形成死循环或被代理。
 pub const FALLBACK_DNS_SERVERS: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
 
-/// TUN 模式下 dns-local 的加密上游（DNSPod DoH，IP 直连免 bootstrap）。
-///
-/// 必须用 DoH 而非明文 UDP：明文 53 的响应可能被链路注入
-pub const TUN_DNS_DOH_SERVER: &str = "120.53.53.53";
-
 /// 系统上游 DNS。
 ///
 /// 关键：TUN 模式下 dns-local 必须用「显式上游」，而这里就是那个上游的来源。
@@ -526,8 +521,8 @@ fn generate_log_config(config: &UserConfig, ctx: &GenContext) -> SingBoxLogConfi
 ///
 /// TUN 模式下系统 DNS 可能已被指向 TUN 劫持地址（172.19.x / fdfe:dcba::），
 /// 这类地址不能作为上游（查询会绕回 sing-box 自己形成死循环）。回环地址同理。
-/// 一个可用地址都找不到时返回 None，真实解析域名会回退到 dns-local。
-fn pick_intranet_dns(servers: &[String]) -> Option<String> {
+/// 一个可用地址都找不到时返回 None（调用方回退到 FALLBACK_DNS_SERVERS）。
+fn pick_system_dns(servers: &[String]) -> Option<String> {
     servers
         .iter()
         .find(|ip| {
@@ -543,42 +538,26 @@ fn generate_dns_config(config: &UserConfig) -> SingBoxDnsConfig {
     let tun = is_tun_mode(&config.proxy_mode_type.to_string());
 
     let mut servers = Vec::new();
-    // 标记了「真实解析」的内网域名所用的上游 tag。
-    // 系统代理模式下 dns-local 就是 local（系统 DNS），直接用它即可；
-    // TUN 模式下 dns-local 是公共 DoH，解析不了企业内网域名，需另开 dns-intranet。
-    let mut real_dns_tag = "dns-local".to_string();
     if tun {
         // TUN 模式下系统 DNS 已被指向 TUN 劫持地址，此时若用 type:'local'，
         // 解析会绕回 sing-box 自己形成死循环（代理服务器域名解析超时、direct 拿到 fakeip 而连不通）。
-        // 上游用 DoH 加密查询（IP 直连免 bootstrap）而非明文 UDP：既防明文 53 的
-        // 链路注入，也不依赖可能返回陈旧/被污染记录的单一明文上游。
-        // 注意：detour 不能指定 "direct" —— sing-box 会以
-        // "detour to an empty direct outbound makes no sense" 直接致命退出（启动即崩）。
+        // 因此显式用 UDP 直连原始系统 DNS（该地址已加入 TUN 路由排除与直连规则，查询不经过 TUN）。
+        //
+        // 不用公共 DoH（此前用腾讯 DoH IP 120.53.53.53）：该入口并发能力很差，
+        // sing-box 并发解析直连域名时大量返回 429 Too Many Requests / HTTP/2 连接被强制关闭
+        // （实测 30 并发 2/3 失败，日志中 static.zhihu.com 等 lookup 失败），导致直连站点
+        // 打开慢或失败。被墙域名的 A/AAAA 走 fakeip + 按域名分流，不依赖这里的解析结果，
+        // 因此明文 DNS 的注入风险不影响代理域名。
+        let upstream = pick_system_dns(&get_system_dns_servers())
+            .unwrap_or_else(|| FALLBACK_DNS_SERVERS[0].to_string());
         servers.push(SingBoxDnsServer {
             tag: "dns-local".to_string(),
-            server_type: "https".to_string(),
-            server: Some(TUN_DNS_DOH_SERVER.to_string()),
+            server_type: "udp".to_string(),
+            server: Some(upstream),
             detour: None,
             inet4_range: None,
             inet6_range: None,
         });
-
-        // 企业内网域名在公共 DNS 上是 NXDOMAIN，
-        // 只能由系统内网 DNS（如公司 10.x 上的 AD/DNS）解析。公共 DoH 无法满足，
-        // 故新增一个走系统内网 DNS 的上游，供「绕过 FakeIP / 真实解析」的域名使用。
-        // 该 IP 来自 get_system_dns_servers()，与 TUN exclude / 上游 DNS 直连规则
-        // 取自同一份列表，查询不会绕回 TUN；不指定 detour（见上方致命退出说明）。
-        if let Some(intranet) = pick_intranet_dns(&get_system_dns_servers()) {
-            servers.push(SingBoxDnsServer {
-                tag: "dns-intranet".to_string(),
-                server_type: "udp".to_string(),
-                server: Some(intranet),
-                detour: None,
-                inet4_range: None,
-                inet6_range: None,
-            });
-            real_dns_tag = "dns-intranet".to_string();
-        }
     } else {
         servers.push(SingBoxDnsServer {
             tag: "dns-local".to_string(),
@@ -602,10 +581,9 @@ fn generate_dns_config(config: &UserConfig) -> SingBoxDnsConfig {
 
     // HTTPS/SVCB 查询（type 65/64）直接返回空 NOERROR，不下发任何 HTTPS RR。
     //
-    // 原因：TUN 模式下 dns-local 是直连公共 DoH（120.53.53.53），它返回的 HTTPS 记录
-    // 带有被污染的 ipv4hint/ipv6hint（hint IP 落在无关网段，如 Facebook 的 2a03:2880:...face:b00c）。
-    // WebKit 会按 RFC 9460 直接连接 hint IP（不走 fakeip、不按域名分流）→ TLS 失败 → 白屏；
-    // Chrome 忽略 hint 只查 A/AAAA，所以同一网络下 Chrome 正常。
+    // 原因：上游 DNS 返回的 HTTPS 记录可能带有被污染的 ipv4hint/ipv6hint（hint IP 落在无关网段，
+    // 如 Facebook 的 2a03:2880:...face:b00c）。WebKit 会按 RFC 9460 直接连接 hint IP
+    // （不走 fakeip、不按域名分流）→ TLS 失败 → 白屏；Chrome 忽略 hint 只查 A/AAAA，所以正常。
     // 回空应答后客户端回退到 A/AAAA，这两类走下方 fakeip/真实 DNS 规则，行为一致。
     rules.push(SingBoxDnsRule {
         query_type: Some(vec!["HTTPS".to_string(), "SVCB".to_string()]),
@@ -635,8 +613,8 @@ fn generate_dns_config(config: &UserConfig) -> SingBoxDnsConfig {
     // 需要真实解析的域名：显式勾选 bypassFakeIP，或策略为直连的域名。
     //
     // 直连域名必须拿真实 IP：fakeip（198.18.x）是虚拟地址，直连出站拨它必然连不通。
-    // 企业内网域名（公网 DNS 为 NXDOMAIN）也必须走系统内网 DNS 才能解析。
-    // 两类都归到 real_dns_tag（TUN 下为 dns-intranet / 系统内网 DNS）。
+    // 企业内网域名（公网 DNS 为 NXDOMAIN）也依赖系统 DNS 才能解析。
+    // 两类都走 dns-local（TUN 下为 UDP 直连系统 DNS，系统 DNS 优先使用公司内网 DNS）。
     let mut bypass: Vec<String> = Vec::new();
     for rule in &config.custom_rules {
         if !rule.enabled || rule.domains.is_empty() {
@@ -654,7 +632,7 @@ fn generate_dns_config(config: &UserConfig) -> SingBoxDnsConfig {
     if !bypass.is_empty() {
         rules.push(SingBoxDnsRule {
             domain_suffix: Some(bypass),
-            server: Some(real_dns_tag),
+            server: Some("dns-local".to_string()),
             ..Default::default()
         });
     }
@@ -708,8 +686,7 @@ fn generate_inbounds(config: &UserConfig) -> Vec<SingBoxInbound> {
     if is_tun_mode(&config.proxy_mode_type.to_string()) {
         let tun = &config.tun_config;
         let mut exclude = vec!["127.0.0.0/8".to_string(), "::1/128".to_string()];
-        // dns-local 的 DoH 上游必须排除在 TUN 路由之外，避免 DNS 查询绕回 TUN
-        exclude.push(format!("{}/32", TUN_DNS_DOH_SERVER));
+        // dns-local 的 UDP 上游（系统 DNS）必须排除在 TUN 路由之外，避免 DNS 查询绕回 TUN
         for ip in get_system_dns_servers() {
             exclude.push(if ip.contains(':') {
                 format!("{}/128", ip)
@@ -1071,7 +1048,6 @@ fn generate_route_config(config: &UserConfig, ctx: &GenContext) -> SingBoxRouteC
 
     // 上游 DNS IP 直连（防 TUN 死循环）
     let mut dns_cidrs: HashSet<String> = HashSet::new();
-    dns_cidrs.insert(format!("{}/32", TUN_DNS_DOH_SERVER));
     for ip in get_system_dns_servers() {
         dns_cidrs.insert(if ip.contains(':') {
             format!("{}/128", ip)
@@ -1322,9 +1298,9 @@ mod tests {
         assert_eq!(apply_dns_fallback(detected.clone()), detected);
     }
 
-    /// pick_intranet_dns 必须跳过 TUN 劫持地址与回环，只挑真实内网/系统 DNS。
+    /// pick_system_dns 必须跳过 TUN 劫持地址与回环，只挑真实系统 DNS。
     #[test]
-    fn pick_intranet_dns_skips_tun_and_loopback() {
+    fn pick_system_dns_skips_tun_and_loopback() {
         let servers = vec![
             "172.19.0.2".to_string(),      // TUN 劫持地址
             "127.0.0.1".to_string(),       // 回环
@@ -1333,21 +1309,20 @@ mod tests {
             "10.126.142.187".to_string(),
         ];
         assert_eq!(
-            pick_intranet_dns(&servers).as_deref(),
+            pick_system_dns(&servers).as_deref(),
             Some("10.126.142.129"),
             "应挑出第一个非 TUN/回环的内网 DNS"
         );
         // 全是不可用地址时返回 None
         let only_tun = vec!["172.19.0.2".to_string(), "127.0.0.1".to_string()];
-        assert_eq!(pick_intranet_dns(&only_tun), None);
-        assert_eq!(pick_intranet_dns(&[]), None);
+        assert_eq!(pick_system_dns(&only_tun), None);
+        assert_eq!(pick_system_dns(&[]), None);
     }
 
-    /// 回归：TUN 模式下直连规则 / bypassFakeIP 规则的域名，其 DNS 必须走
-    /// dns-intranet（系统内网 DNS），而不是公共 DoH（dns-local），
-    /// 否则 archery.mcdchina.net 这类内网域名被公共 DNS 判 NXDOMAIN 而失败。
+    /// 回归：TUN 模式下直连 / bypassFakeIP 域名的真实解析必须走 dns-local（UDP 系统 DNS），
+    /// 且不得再使用公共 DoH（腾讯 120.53.53.53 并发限流 429 导致 lookup 失败）。
     #[test]
-    fn tun_direct_domains_resolve_via_intranet_dns() {
+    fn tun_direct_domains_resolve_via_system_udp_dns() {
         let mut cfg = sample_config();
         cfg.proxy_mode_type = crate::config::ProxyModeType::Tun;
         cfg.custom_rules.push(crate::config::DomainRule {
@@ -1360,16 +1335,29 @@ mod tests {
         let sb = generate_singbox_config(&cfg, &sample_ctx()).unwrap();
         let dns = sb.dns.as_ref().unwrap();
 
-        // 存在 dns-intranet 上游，且指向 udp 类型的系统 DNS
-        let intranet = dns
+        // dns-local 是 UDP 直连系统 DNS（不再有 https / dns-intranet）
+        let local = dns
             .servers
             .iter()
-            .find(|s| s.tag == "dns-intranet")
-            .expect("TUN 模式应生成 dns-intranet 上游");
-        assert_eq!(intranet.server_type, "udp");
-        assert!(intranet.server.is_some());
+            .find(|s| s.tag == "dns-local")
+            .expect("缺少 dns-local 上游");
+        assert_eq!(local.server_type, "udp");
+        let upstream = local.server.clone().expect("dns-local 缺少 server");
+        assert!(
+            get_system_dns_servers().contains(&upstream),
+            "TUN 的 dns-local 上游 {} 必须取自系统 DNS（与 TUN exclude / 直连规则一致）",
+            upstream
+        );
+        assert!(
+            !dns.servers.iter().any(|s| s.tag == "dns-intranet"),
+            "已统一到 dns-local，不应再生成 dns-intranet"
+        );
+        assert!(
+            !dns.servers.iter().any(|s| s.server_type == "https"),
+            "TUN 不应再使用公共 DoH（并发 429 限流）"
+        );
 
-        // 真实解析规则的 server 指向 dns-intranet（而非 dns-local / fakeip）
+        // 真实解析规则的 server 指向 dns-local（而非 fakeip）
         let real_rule = dns
             .rules
             .as_ref()
@@ -1382,7 +1370,7 @@ mod tests {
                     .unwrap_or(false)
             })
             .expect("应生成内网域名真实解析规则");
-        assert_eq!(real_rule.server.as_deref(), Some("dns-intranet"));
+        assert_eq!(real_rule.server.as_deref(), Some("dns-local"));
     }
 
     /// 回归：HTTPS/SVCB 查询必须回空 NOERROR，不得落到 dns-local 下发被污染的 hint。
@@ -1420,15 +1408,17 @@ mod tests {
         }
     }
 
-    /// 系统代理模式下 dns-local 本就是 local（系统 DNS），不应多生成 dns-intranet。
+    /// 系统代理模式下 dns-local 保持 local（系统 DNS），也不应出现 DoH / dns-intranet。
     #[test]
     fn system_proxy_mode_has_no_intranet_dns_server() {
         let cfg = sample_config(); // 默认 systemProxy
         let sb = generate_singbox_config(&cfg, &sample_ctx()).unwrap();
         let dns = sb.dns.as_ref().unwrap();
+        let local = dns.servers.iter().find(|s| s.tag == "dns-local").unwrap();
+        assert_eq!(local.server_type, "local");
         assert!(
-            !dns.servers.iter().any(|s| s.tag == "dns-intranet"),
-            "系统代理模式不需要独立的 dns-intranet"
+            !dns.servers.iter().any(|s| s.tag == "dns-intranet" || s.server_type == "https"),
+            "系统代理模式不需要 dns-intranet / DoH"
         );
     }
 
