@@ -22,6 +22,7 @@ mod sysproxy;
 mod tray;
 
 use chrono::Utc;
+use regex::Regex;
 use serde_json::Value;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -789,28 +790,22 @@ pub(crate) fn run_tray_speedtest(app: &tauri::AppHandle) {
 // ---------------------------------------------------------------------------
 // 自动更新：GitHub Release 检查 + 下载 + 安装（对齐 Electron UpdateService）
 // ---------------------------------------------------------------------------
-// 检查 https://api.github.com/repos/zhangjh/FlowZ/releases/latest，
+// 检查 https://github.com/zhangjh/FlowZ/releases.atom（Atom Feed），
 // 对比当前版本，有新版则返回下载链接；前端触发后应用内下载安装包（带进度事件），
 // 下载完成再启动安装程序并退出应用，无需用户手动操作。
+// 使用 github.com 网页源而非 api.github.com：未认证 API 按出口 IP 限流
+// 60 次/小时，是此前检查更新频繁失败的主要原因；Atom Feed 不受该限额影响。
+// Feed 不携带资产列表，安装包文件名按 Tauri 打包规则由 tag 推导（见 release_asset_file_name）。
 
 const GITHUB_REPO: &str = "zhangjh/FlowZ";
 
-#[derive(serde::Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    name: Option<String>,
+/// Atom Feed 单条 release 的关键字段
+struct AtomRelease {
+    tag: String,
+    title: Option<String>,
     body: Option<String>,
+    updated: Option<String>,
     html_url: String,
-    published_at: Option<String>,
-    prerelease: bool,
-    assets: Vec<GitHubAsset>,
-}
-
-#[derive(serde::Deserialize)]
-struct GitHubAsset {
-    name: String,
-    browser_download_url: String,
-    size: u64,
 }
 
 fn current_version() -> String {
@@ -830,8 +825,7 @@ fn is_newer(latest: &str, current: &str) -> bool {
 
 /// 更新请求使用的 HTTP 客户端，与“代理设置”保持一致：
 /// - 代理未运行时直连（no_proxy，避免受系统/环境变量代理影响）；
-/// - 代理运行时经由 sing-box 本地 HTTP 代理（127.0.0.1:http_port），
-///   降低 GitHub API 按出口 IP 未认证限流（60 次/小时）的概率。
+/// - 代理运行时经由 sing-box 本地 HTTP 代理（127.0.0.1:http_port）。
 async fn build_update_http_client(
     app: &tauri::AppHandle,
     timeout: std::time::Duration,
@@ -896,11 +890,11 @@ async fn update_check(app: tauri::AppHandle, include_prerelease: bool) -> Result
 
 pub(crate) async fn update_check_inner(
     app: &tauri::AppHandle,
-    include_prerelease: bool,
+    _include_prerelease: bool,
 ) -> Result<Value, String> {
     let client = build_update_http_client(app, std::time::Duration::from_secs(10)).await?;
 
-    let url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
+    let url = format!("https://github.com/{}/releases.atom", GITHUB_REPO);
     let resp = client
         .get(&url)
         .send()
@@ -909,75 +903,126 @@ pub(crate) async fn update_check_inner(
 
     let status = resp.status();
     if !status.is_success() {
-        // 403/429 通常是 GitHub 对当前出口 IP 的未认证限流（60 次/小时，按 IP 计数）：
-        // 命中时给出可操作的中文提示，避免直接把原始 JSON 抛给用户
-        if matches!(status.as_u16(), 403 | 429) {
-            return Err(
-                "GitHub 接口访问过于频繁，请稍后再试（未登录状态下每小时限额 60 次）"
-                    .to_string(),
-            );
-        }
         let body = resp.text().await.unwrap_or_default();
-        // 404 = 还没有发布过 release；其他按原文返回
-        if status.as_u16() == 404 {
-            return Ok(serde_json::json!({ "hasUpdate": false }));
-        }
-        return Err(format!("GitHub API 返回 {}: {}", status.as_u16(), body.chars().take(200).collect::<String>()));
+        return Err(format!(
+            "检查更新失败: HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(200).collect::<String>()
+        ));
     }
 
-    let release: GitHubRelease = resp
-        .json()
+    let feed = resp
+        .text()
         .await
-        .map_err(|e| format!("解析 release 信息失败: {}", e))?;
-
-    if release.prerelease && !include_prerelease {
-        return Ok(serde_json::json!({ "hasUpdate": false }));
-    }
-
-    let current = current_version();
-    if !is_newer(&release.tag_name, &current) {
-        return Ok(serde_json::json!({ "hasUpdate": false }));
-    }
-
-    // 按当前平台选安装包；未找到对应平台安装包时视为无更新（对齐 Electron）
-    let (download_url, file_name, file_size) = match pick_asset(&release.assets) {
-        Some(a) => (a.browser_download_url.clone(), a.name.clone(), a.size),
+        .map_err(|e| format!("读取更新信息失败: {}", e))?;
+    let release = match parse_latest_release(&feed) {
+        Some(r) => r,
+        // 没有发布过 release（feed 无 entry）
         None => return Ok(serde_json::json!({ "hasUpdate": false })),
     };
+
+    let current = current_version();
+    if !is_newer(&release.tag, &current) {
+        return Ok(serde_json::json!({ "hasUpdate": false }));
+    }
+
+    let version = release.tag.trim_start_matches(['v', 'V']).to_string();
+    let file_name = release_asset_file_name(&version);
+    let download_url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        GITHUB_REPO, release.tag, file_name
+    );
 
     Ok(serde_json::json!({
         "hasUpdate": true,
         "updateInfo": {
-            "version": release.tag_name.trim_start_matches(['v', 'V']),
-            "title": release.name.unwrap_or_else(|| format!("FlowZ {}", release.tag_name)),
+            "version": version,
+            "title": release.title.unwrap_or_else(|| format!("FlowZ {}", release.tag)),
             "releaseNotes": release.body.unwrap_or_default(),
             "downloadUrl": download_url,
-            "fileSize": file_size,
-            "publishedAt": release.published_at.unwrap_or_default(),
-            "isPrerelease": release.prerelease,
+            // Feed 不含文件大小；update_download 会退回使用响应的 Content-Length
+            "fileSize": 0,
+            "publishedAt": release.updated.unwrap_or_default(),
+            // Feed 不区分预发布，首个 entry 即最新正式发布
+            "isPrerelease": false,
             "fileName": file_name,
             "releasePage": release.html_url,
         },
     }))
 }
 
-/// 按当前平台挑选安装包
-fn pick_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
-    #[cfg(target_os = "windows")]
-    let keywords = [".exe"];
-    #[cfg(target_os = "macos")]
-    #[cfg(target_arch = "aarch64")]
-    let keywords = [".dmg"];
-    #[cfg(target_os = "macos")]
-    #[cfg(not(target_arch = "aarch64"))]
-    let keywords = [".dmg"];
-    #[cfg(target_os = "linux")]
-    let keywords = [".AppImage", ".deb"];
+/// 解析 releases.atom，取最新一条 release（首个 entry）。
+/// Feed 按发布时间倒序排列；entry 的 content 为转义后的 HTML。
+fn parse_latest_release(feed: &str) -> Option<AtomRelease> {
+    let entry = Regex::new(r"(?s)<entry>(.*?)</entry>")
+        .ok()?
+        .captures(feed)?
+        .get(1)?
+        .as_str();
 
-    assets.iter().find(|a| {
-        let name = a.name.to_lowercase();
-        keywords.iter().any(|k| name.ends_with(k))
+    let field = |pattern: &str| -> Option<String> {
+        Regex::new(pattern)
+            .ok()?
+            .captures(entry)
+            .map(|c| unescape_xml(c[1].trim()))
+    };
+
+    // 链接形如 https://github.com/zhangjh/FlowZ/releases/tag/v4.0.9，末尾即 tag
+    let html_url = Regex::new(r#"<link[^>]*href="([^"]+)""#)
+        .ok()?
+        .captures(entry)?
+        .get(1)?
+        .as_str()
+        .to_string();
+    let tag = html_url.rsplit('/').next()?.to_string();
+    if tag.is_empty() {
+        return None;
+    }
+
+    Some(AtomRelease {
+        tag,
+        title: field(r"(?s)<title>(.*?)</title>"),
+        body: field(r"(?s)<content[^>]*>(.*?)</content>"),
+        updated: field(r"(?s)<updated>(.*?)</updated>"),
+        html_url,
     })
+}
+
+/// 单遍还原 XML 实体，避免 `&amp;lt;` 被二次解码成 `<`
+fn unescape_xml(text: &str) -> String {
+    let re = Regex::new(r"&(amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);").unwrap();
+    re.replace_all(text, |caps: &regex::Captures| match &caps[1] {
+        "amp" => "&".to_string(),
+        "lt" => "<".to_string(),
+        "gt" => ">".to_string(),
+        "quot" => "\"".to_string(),
+        "apos" => "'".to_string(),
+        entity => {
+            let code = if let Some(hex) = entity.strip_prefix("#x") {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                entity.strip_prefix('#').and_then(|d| d.parse().ok())
+            };
+            code.and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| caps[0].to_string())
+        }
+    })
+    .into_owned()
+}
+
+/// 按当前平台推导安装包文件名。Tauri 打包产物命名固定（与 release.yml 上传的产物一致）：
+/// Windows `FlowZ_{version}_x64-setup.exe`、macOS `FlowZ_{version}_aarch64.dmg`、
+/// Linux `FlowZ_{version}_amd64.AppImage`。
+fn release_asset_file_name(version: &str) -> String {
+    #[cfg(target_os = "windows")]
+    let suffix = "x64-setup.exe";
+    #[cfg(target_os = "macos")]
+    let suffix = "aarch64.dmg";
+    #[cfg(target_os = "linux")]
+    let suffix = "amd64.AppImage";
+
+    format!("FlowZ_{}_{}", version, suffix)
 }
 
 /// 下载更新安装包（对应 Electron UpdateService.downloadUpdate）。
